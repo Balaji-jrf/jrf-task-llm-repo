@@ -42,7 +42,17 @@ BEDROCK_MODELS = [
         "description": "Open-weight alternative (US West region)",
         "region": "us-west-2",
     },
+    {
+        "model_id": "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        "display_name": "Claude Haiku 4.5",
+        "description": "Most careful with sources; best for questions across many documents (US region)",
+        "region": "us-east-1",
+    },
 ]
+
+# Small, cheap model used for the helper steps of multi-document answers
+# (rewriting a follow-up question and listing search keywords).
+HELPER_MODEL_ID = os.environ.get("HELPER_MODEL_ID", "amazon.nova-lite-v1:0")
 
 _bedrock_clients = {}
 
@@ -55,6 +65,31 @@ def _bedrock_client(model_id):
     if region not in _bedrock_clients:
         _bedrock_clients[region] = boto3.client("bedrock-runtime", region_name=region)
     return _bedrock_clients[region]
+
+
+def converse(model_id: str, system: str, messages: list[dict], max_tokens: int = 1500,
+             temperature: float = 0.1) -> dict:
+    """One Bedrock Converse call. Returns {text, usage, seconds}; raises on failure."""
+    t0 = time.perf_counter()
+    response = _bedrock_client(model_id).converse(
+        modelId=model_id,
+        messages=messages,
+        system=[{"text": system}],
+        inferenceConfig={"maxTokens": max_tokens, "temperature": temperature},
+    )
+    blocks = response.get("output", {}).get("message", {}).get("content", [])
+    text = " ".join(b["text"] for b in blocks if isinstance(b, dict) and b.get("text")).strip()
+    usage = response.get("usage", {})
+    return {
+        "text": text,
+        "usage": {"input_tokens": usage.get("inputTokens", 0), "output_tokens": usage.get("outputTokens", 0)},
+        "seconds": round(time.perf_counter() - t0, 2),
+        "stop_reason": response.get("stopReason", ""),
+    }
+
+
+def display_name(model_id: str) -> str:
+    return next((m["display_name"] for m in BEDROCK_MODELS if m["model_id"] == model_id), model_id)
 
 
 def is_supported_model(model_id):

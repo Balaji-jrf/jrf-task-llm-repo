@@ -24,6 +24,7 @@ import boto3
 from boto3.dynamodb.conditions import Key
 
 import bedrock_model
+import corpus
 
 _LOG = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -36,8 +37,13 @@ FUNCTION_NAME = os.environ.get("AWS_LAMBDA_FUNCTION_NAME", "")
 DEFAULT_TOP_K = int(os.environ.get("DEFAULT_TOP_K", "5"))
 MAX_TOP_K = int(os.environ.get("MAX_TOP_K", "8"))
 SUPPORTED_MODES = {
-    "chat", "summarize_doc", "summarize_chapter", "summarize_page"
+    "chat", "summarize_doc", "summarize_chapter", "summarize_page", "corpus"
 }
+# "corpus" answers once across many documents; the per-document modes stay small.
+MAX_CORPUS_DOCUMENTS = int(os.environ.get("MAX_CORPUS_DOCUMENTS", "200"))
+MAX_PER_DOCUMENT_DOCUMENTS = 5
+CORPUS_SOURCES = {"ocr", "extracted", "both"}
+CORPUS_DEPTHS = {"focused", "thorough"}
 
 _dynamo = boto3.resource("dynamodb")
 _lambda_client = boto3.client("lambda")
@@ -139,18 +145,38 @@ def _decimal_to_native(obj):
     return obj
 
 
+def _chunks_of(doc_id: str) -> list[dict]:
+    items = []
+    kwargs = {"KeyConditionExpression": Key("document_id").eq(doc_id)}
+    while True:
+        response = _chunks_table.query(**kwargs)
+        items.extend(_decimal_to_native(response.get("Items", [])))
+        last_key = response.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        kwargs["ExclusiveStartKey"] = last_key
+    # "#META" rows describe the index of a document; they are not text.
+    return [item for item in items if not str(item.get("chunk_id", "")).startswith("#")]
+
+
 def _get_chunks_for_documents(document_ids: list[str]) -> list[dict]:
-    all_chunks = []
-    for doc_id in document_ids:
-        kwargs = {"KeyConditionExpression": Key("document_id").eq(doc_id)}
-        while True:
-            response = _chunks_table.query(**kwargs)
-            all_chunks.extend(_decimal_to_native(response.get("Items", [])))
-            last_key = response.get("LastEvaluatedKey")
-            if not last_key:
-                break
-            kwargs["ExclusiveStartKey"] = last_key
-    return all_chunks
+    """All chunks of the documents; many documents are read in parallel."""
+    if len(document_ids) <= 1:
+        return [c for doc_id in document_ids for c in _chunks_of(doc_id)]
+    with ThreadPoolExecutor(max_workers=min(16, len(document_ids))) as executor:
+        return [c for chunks in executor.map(_chunks_of, document_ids) for c in chunks]
+
+
+def _set_stage(job_id: str, stage: str) -> None:
+    """Progress line shown while a long answer is being prepared."""
+    try:
+        _jobs_table.update_item(
+            Key={"job_id": job_id},
+            UpdateExpression="SET stage = :s, stage_at = :t",
+            ExpressionAttributeValues={":s": stage[:200], ":t": int(time.time())},
+        )
+    except Exception:  # progress is best effort
+        _LOG.warning("Could not record stage for %s", job_id)
 
 
 def _get_history(chat_id: str) -> list[dict]:
@@ -208,9 +234,11 @@ def _save_turn(chat_id: str, turn_number: int, question: str, answers: list[dict
         UpdateExpression=(
             "SET title = if_not_exists(title, :q), "
             "document_ids = :d, model_ids = :m, "
-            "updated_at = :t, turn_count = :n"
+            "updated_at = :t, turn_count = :n, #md = :md"
         ),
+        ExpressionAttributeNames={"#md": "mode"},
         ExpressionAttributeValues={
+            ":md": mode,
             ":q": question[:80],
             ":d": document_ids,
             ":m": model_ids,
@@ -410,6 +438,10 @@ def _run_chat(job_id: str, payload: dict) -> None:
     _LOG.info("[CHAT] job_id=%s chat_id=%s mode=%s models=%s docs=%s",
               job_id, chat_id, mode, model_ids, document_ids)
 
+    if mode == "corpus":
+        _run_corpus_chat(job_id, chat_id, payload)
+        return
+
     question = _build_summarization_question(mode, payload) if mode != "chat" else question_raw
 
     t0 = time.perf_counter()
@@ -485,6 +517,50 @@ def _run_chat(job_id: str, payload: dict) -> None:
     )
 
 
+def _corpus_history(chat_id: str) -> list[dict]:
+    turns = []
+    for turn in _get_history(chat_id):
+        answer = next((a for a in turn.get("answers", []) if a.get("text")), None)
+        if answer:
+            turns.append({"question": turn.get("question", ""), "answer": answer.get("text", "")})
+    return turns
+
+
+def _run_corpus_chat(job_id: str, chat_id: str, payload: dict) -> None:
+    """One answer across all selected documents (see corpus.py)."""
+    document_ids = payload["document_ids"]
+    model_id = payload["model_ids"][0]
+    question = payload.get("question", "")
+    history = _corpus_history(chat_id)
+    result = corpus.answer(
+        model_id=model_id,
+        question=question,
+        document_ids=document_ids,
+        source=payload.get("source", "ocr"),
+        depth=payload.get("depth", "focused"),
+        history=history,
+        load_chunks=_get_chunks_for_documents,
+        document_names=payload.get("document_names") or {},
+        extraction_model=payload.get("extraction_model") or "",
+        progress=lambda stage: _set_stage(job_id, stage),
+    )
+    _save_turn(chat_id, len(history) + 1, question, [result], document_ids, [model_id], "corpus")
+    _jobs_table.update_item(
+        Key={"job_id": job_id},
+        UpdateExpression="SET #s = :s, #r = :r, completed_at = :t, stage = :g",
+        ExpressionAttributeNames={"#s": "status", "#r": "result"},
+        ExpressionAttributeValues={
+            ":s": "completed",
+            ":r": _floats_to_decimal({
+                "chat_id": chat_id, "question": question, "answers": [result],
+                "status": "complete", "mode": "corpus",
+            }),
+            ":t": int(time.time()),
+            ":g": "Done",
+        },
+    )
+
+
 # ── handler ───────────────────────────────────────────────────────────────────
 
 def lambda_handler(event, context):
@@ -518,13 +594,24 @@ def lambda_handler(event, context):
             document_ids = body.get("document_ids", [])
             model_ids = body.get("model_ids", [])
             mode = body.get("mode", "chat")
+            limit = MAX_CORPUS_DOCUMENTS if mode == "corpus" else MAX_PER_DOCUMENT_DOCUMENTS
             if (
                 not isinstance(document_ids, list)
                 or not document_ids
-                or len(document_ids) > 5
+                or len(document_ids) > limit
                 or any(not isinstance(doc_id, str) or not doc_id.strip() for doc_id in document_ids)
             ):
-                return _cors({"error": "document_ids must contain between 1 and 5 document IDs"}, 400)
+                return _cors({"error": f"document_ids must contain between 1 and {limit} document IDs"}, 400)
+            if mode == "corpus":
+                if body.get("source", "ocr") not in CORPUS_SOURCES:
+                    return _cors({"error": "source must be ocr, extracted or both"}, 400)
+                if body.get("depth", "focused") not in CORPUS_DEPTHS:
+                    return _cors({"error": "depth must be focused or thorough"}, 400)
+                names = body.get("document_names")
+                if names is not None and not isinstance(names, dict):
+                    return _cors({"error": "document_names must be an object"}, 400)
+                if names:
+                    body["document_names"] = {str(k)[:80]: str(v)[:200] for k, v in list(names.items())[:MAX_CORPUS_DOCUMENTS]}
             document_ids = list(dict.fromkeys(doc_id.strip() for doc_id in document_ids))
 
             if not model_ids:
@@ -534,7 +621,7 @@ def lambda_handler(event, context):
             if mode == "summarize_page" and not _parse_page_range(body.get("page_range", "")):
                 return _cors({"error": "page_range must be a page number or range such as 5-20"}, 400)
             question = body.get("question", "")
-            if mode == "chat" and (not isinstance(question, str) or not question.strip()):
+            if mode in ("chat", "corpus") and (not isinstance(question, str) or not question.strip()):
                 return _cors({"error": "question required for chat mode"}, 400)
             compare_mode = body.get("compare_mode", False)
             if not isinstance(compare_mode, bool):
@@ -549,18 +636,21 @@ def lambda_handler(event, context):
                 }, 400)
 
             job_id = str(uuid.uuid4())
-            payload = {**body, "job_id": job_id, "mode": mode}
+            chat_id = body.get("chat_id") or str(uuid.uuid4())
+            payload = {**body, "job_id": job_id, "mode": mode, "chat_id": chat_id}
             _jobs_table.put_item(Item={
                 "job_id": job_id,
                 "status": "running",
+                "stage": "Queued",
                 "created_at": int(time.time()),
+                "expires_at": int(time.time()) + 86400,
             })
             _lambda_client.invoke(
                 FunctionName=FUNCTION_NAME,
                 InvocationType="Event",
                 Payload=json.dumps(payload),
             )
-            return _cors({"job_id": job_id, "chat_id": body.get("chat_id", ""), "status": "running"}, 202)
+            return _cors({"job_id": job_id, "chat_id": chat_id, "status": "running"}, 202)
         except Exception as exc:
             _LOG.exception("POST /chat failed")
             return _cors({"error": str(exc)}, 500)
