@@ -7,8 +7,18 @@ Flow:
 4. Reuse unchanged chunks or replace old chunks, then save per-document results.
 
 Routes:
-  POST /api/llm/documents/index          Start an indexing job.
+  POST /api/llm/documents/index          Start an indexing job (1 to 200 documents).
+       body {"action": "status", "document_ids": [...], "include_extraction": bool}
+       instead returns, per document, whether it is indexed (and whether it has
+       extraction runs), without starting anything.
   GET  /api/llm/documents/index/{job_id} Poll the job result.
+
+Large jobs are split into batches of BATCH_SIZE documents; each batch runs in its
+own asynchronous invocation and adds its results to the job, so 100+ documents
+index in about the time of one batch.
+
+Each indexed document also gets a "#META" row (chunk count, pages, chunker
+version, time) in the chunks table, which the status action reads.
 """
 
 import hashlib
@@ -17,11 +27,16 @@ import logging
 import os
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import boto3
 from boto3.dynamodb.conditions import Key
 
-from chunker import chunk_document
+from chunker import CHUNKER_VERSION, chunk_document
+
+MAX_DOCUMENTS = int(os.environ.get("MAX_INDEX_DOCUMENTS", "200"))
+BATCH_SIZE = int(os.environ.get("INDEX_BATCH_SIZE", "8"))
+META_ID = "#META"
 
 _LOG = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -130,6 +145,49 @@ def _write_chunks(chunks: list[dict]) -> None:
     _LOG.info("[DDB] Batch write complete")
 
 
+def _write_meta(document_id: str, filename: str, chunks: list[dict], source_hash: str) -> None:
+    _chunks_table.put_item(Item=_floats_to_decimal({
+        "document_id": document_id,
+        "chunk_id": META_ID,
+        "filename": filename,
+        "chunk_count": len(chunks),
+        "pages": len({c["page"] for c in chunks}),
+        "tables": len({t for c in chunks for t in c.get("tables", [])}),
+        "source_hash": source_hash,
+        "chunker_version": CHUNKER_VERSION,
+        "indexed_at": int(time.time()),
+    }))
+
+
+def _meta(document_id: str) -> dict | None:
+    resp = _chunks_table.query(
+        KeyConditionExpression=Key("document_id").eq(document_id) & Key("chunk_id").eq(META_ID),
+    )
+    items = resp.get("Items", [])
+    return items[0] if items else None
+
+
+def index_status(document_ids: list[str]) -> dict:
+    def one(doc_id):
+        try:
+            meta = _meta(doc_id)
+        except Exception as exc:  # noqa: BLE001
+            return doc_id, {"indexed": False, "error": str(exc)[:120]}
+        if not meta:
+            return doc_id, {"indexed": False}
+        version = int(meta.get("chunker_version", 0))
+        return doc_id, {
+            "indexed": True,
+            "current": version >= CHUNKER_VERSION,
+            "chunks": int(meta.get("chunk_count", 0)),
+            "pages": int(meta.get("pages", 0)),
+            "tables": int(meta.get("tables", 0)),
+            "indexed_at": int(meta.get("indexed_at", 0)),
+        }
+    with ThreadPoolExecutor(max_workers=min(16, max(1, len(document_ids)))) as pool:
+        return dict(pool.map(one, document_ids))
+
+
 def _existing_chunks(document_id: str) -> list[dict]:
     items = []
     kwargs = {
@@ -155,81 +213,77 @@ def _delete_existing_chunks(document_id: str, items: list[dict] | None = None) -
 
 # ── async worker ─────────────────────────────────────────────────────────────
 
-def _run_indexing(job_id: str, document_ids: list[str]) -> None:
-    _LOG.info("[JOB] Starting indexing job_id=%s for %d documents: %s",
-              job_id, len(document_ids), document_ids)
-    indexed = []
-    errors  = []
+def _index_one(doc_id: str) -> tuple[bool, dict]:
+    """Index one document. Returns (ok, result-or-error)."""
+    _LOG.info("[DOC] Processing document_id=%s", doc_id)
+    try:
+        ocr = _fetch_ocr_document(doc_id)
+        filename = ocr.get("doc_name") or ocr.get("filename") or doc_id
+        source_hash = hashlib.sha256(
+            json.dumps(ocr, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        chunks = chunk_document(ocr, source_hash=source_hash)
+        _LOG.info("[DOC] Chunked — document_id=%s  chunks=%d", doc_id, len(chunks))
+        if not chunks:
+            raise ValueError(f"{filename} has no searchable OCR text or table rows.")
 
-    for doc_id in document_ids:
-        _LOG.info("[DOC] Processing document_id=%s", doc_id)
-        try:
-            ocr = _fetch_ocr_document(doc_id)
-
-            elements = ocr.get("elements")
-            _LOG.info(
-                "[DOC] OCR fetched — document_id=%s  filename=%s  elements_type=%s  elements_count=%s",
-                doc_id,
-                ocr.get("filename"),
-                type(elements).__name__,
-                len(elements) if isinstance(elements, list) else "N/A",
+        existing = _existing_chunks(doc_id)
+        has_meta = any(item.get("chunk_id") == META_ID for item in existing)
+        existing = [item for item in existing if item.get("chunk_id") != META_ID]
+        pages = len({c["page"] for c in chunks})
+        if (
+            has_meta
+            and len(existing) == len(chunks)
+            and all(
+                item.get("source_hash") == source_hash
+                and item.get("chunker_version") == chunks[0]["chunker_version"]
+                for item in existing
             )
+        ):
+            _LOG.info("[DOC] Reusing %d unchanged chunks for %s", len(existing), doc_id)
+            return True, {"document_id": doc_id, "filename": filename, "pages": pages,
+                          "chunks_indexed": 0, "chunks_reused": len(existing), "unchanged": True}
 
-            source_hash = hashlib.sha256(
-                json.dumps(ocr, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            ).hexdigest()
-            chunks = chunk_document(ocr, source_hash=source_hash)
-            _LOG.info("[DOC] Chunked — document_id=%s  chunks=%d", doc_id, len(chunks))
-            if not chunks:
-                raise ValueError(f"Document {doc_id} has no searchable OCR text or table rows.")
+        _delete_existing_chunks(doc_id, existing)
+        _write_chunks(chunks)
+        _write_meta(doc_id, filename, chunks, source_hash)
+        _LOG.info("[DOC] SUCCESS document_id=%s  chunks_indexed=%d", doc_id, len(chunks))
+        return True, {"document_id": doc_id, "filename": filename, "pages": pages,
+                      "chunks_indexed": len(chunks), "chunks_reused": 0, "unchanged": False}
+    except Exception as exc:
+        _LOG.exception("[DOC] FAILED document_id=%s  error=%s", doc_id, exc)
+        return False, {"document_id": doc_id, "error": str(exc)[:300]}
 
-            existing = _existing_chunks(doc_id)
-            if (
-                len(existing) == len(chunks)
-                and all(
-                    item.get("source_hash") == source_hash
-                    and item.get("chunker_version") == chunks[0]["chunker_version"]
-                    for item in existing
-                )
-            ):
-                indexed.append({
-                    "document_id": doc_id,
-                    "chunks_indexed": 0,
-                    "chunks_reused": len(existing),
-                    "unchanged": True,
-                })
-                _LOG.info("[DOC] Reusing %d unchanged chunks for %s", len(existing), doc_id)
-                continue
 
-            _delete_existing_chunks(doc_id, existing)
-            _write_chunks(chunks)
-            indexed.append({
-                "document_id": doc_id,
-                "chunks_indexed": len(chunks),
-                "chunks_reused": 0,
-                "unchanged": False,
-            })
-            _LOG.info("[DOC] SUCCESS document_id=%s  chunks_indexed=%d", doc_id, len(chunks))
+def _run_indexing(job_id: str, document_ids: list[str]) -> None:
+    """Index one batch of a job and add its results to the job record."""
+    _LOG.info("[JOB] job_id=%s batch of %d documents", job_id, len(document_ids))
+    with ThreadPoolExecutor(max_workers=min(4, len(document_ids))) as pool:
+        outcomes = list(pool.map(_index_one, document_ids))
+    indexed = [info for ok, info in outcomes if ok]
+    errors = [info for ok, info in outcomes if not ok]
 
-        except Exception as exc:
-            _LOG.exception("[DOC] FAILED document_id=%s  error=%s", doc_id, exc)
-            errors.append({"document_id": doc_id, "error": str(exc)})
-
-    final_status = "completed" if not errors else ("partial" if indexed else "failed")
-    _LOG.info("[JOB] Finished job_id=%s  status=%s  indexed=%d  errors=%d",
-              job_id, final_status, len(indexed), len(errors))
-
-    _jobs_table.update_item(
+    item = _jobs_table.update_item(
         Key={"job_id": job_id},
-        UpdateExpression="SET #s = :s, indexed_documents = :i, errors = :e, completed_at = :t",
-        ExpressionAttributeNames={"#s": "status"},
-        ExpressionAttributeValues={
-            ":s": final_status,
-            ":i": indexed,
-            ":e": errors,
-            ":t": int(time.time()),
-        },
-    )
+        UpdateExpression=(
+            "SET indexed_documents = list_append(if_not_exists(indexed_documents, :empty), :i), "
+            "errors = list_append(if_not_exists(errors, :empty), :e) ADD done_count :n"
+        ),
+        ExpressionAttributeValues={":i": indexed, ":e": errors, ":empty": [], ":n": len(document_ids)},
+        ReturnValues="ALL_NEW",
+    )["Attributes"]
+    total = int(item.get("total", len(document_ids)))
+    if int(item.get("done_count", 0)) >= total:
+        all_errors = item.get("errors") or []
+        all_indexed = item.get("indexed_documents") or []
+        final_status = "completed" if not all_errors else ("partial" if all_indexed else "failed")
+        _jobs_table.update_item(
+            Key={"job_id": job_id},
+            UpdateExpression="SET #s = :s, completed_at = :t",
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={":s": final_status, ":t": int(time.time())},
+        )
+        _LOG.info("[JOB] Finished job_id=%s status=%s", job_id, final_status)
 
 
 # ── handler ───────────────────────────────────────────────────────────────────
@@ -260,28 +314,41 @@ def lambda_handler(event, context):
             if (
                 not isinstance(document_ids, list)
                 or not document_ids
-                or len(document_ids) > 5
+                or len(document_ids) > MAX_DOCUMENTS
                 or any(not isinstance(doc_id, str) or not doc_id.strip() for doc_id in document_ids)
             ):
-                return _cors({"error": "document_ids must contain between 1 and 5 document IDs"}, 400)
+                return _cors({"error": f"document_ids must contain between 1 and {MAX_DOCUMENTS} document IDs"}, 400)
             document_ids = list(dict.fromkeys(doc_id.strip() for doc_id in document_ids))
 
+            if body.get("action") == "status":
+                result = {"documents": index_status(document_ids), "chunker_version": CHUNKER_VERSION}
+                if body.get("include_extraction"):
+                    import corpus  # only needed for this lookup
+                    result["extraction"] = corpus.extraction_summary(document_ids)
+                return _cors(result)
+
             job_id = str(uuid.uuid4())
-            _LOG.info("[POST] Creating job job_id=%s", job_id)
+            batches = [document_ids[i:i + BATCH_SIZE] for i in range(0, len(document_ids), BATCH_SIZE)]
+            _LOG.info("[POST] Creating job job_id=%s (%d batches)", job_id, len(batches))
             _jobs_table.put_item(Item={
                 "job_id":       job_id,
                 "status":       "running",
                 "document_ids": document_ids,
+                "total":        len(document_ids),
+                "done_count":   0,
+                "indexed_documents": [],
+                "errors":       [],
                 "created_at":   int(time.time()),
+                "expires_at":   int(time.time()) + 86400,
             })
 
-            _LOG.info("[POST] Async-invoking self FunctionName=%s", FUNCTION_NAME)
-            _lambda_client.invoke(
-                FunctionName=FUNCTION_NAME,
-                InvocationType="Event",
-                Payload=json.dumps({"job_id": job_id, "document_ids": document_ids}),
-            )
-            _LOG.info("[POST] Async invoke dispatched job_id=%s", job_id)
+            for batch in batches:
+                _lambda_client.invoke(
+                    FunctionName=FUNCTION_NAME,
+                    InvocationType="Event",
+                    Payload=json.dumps({"job_id": job_id, "document_ids": batch}),
+                )
+            _LOG.info("[POST] Async invokes dispatched job_id=%s", job_id)
             return _cors({"job_id": job_id, "status": "running"}, 202)
 
         except Exception as exc:

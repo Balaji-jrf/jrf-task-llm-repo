@@ -65,6 +65,45 @@ jrf-task-llm-aws-plan/
 
 ---
 
+## Multi-document chat (one answer across many documents)
+
+The app's main mode asks one question across 1 to 200 selected documents and writes a
+single answer in which every claim carries a source marker. Clicking a marker opens the
+document at the cited page with the paragraph, heading or table boxed.
+
+Three things can be chosen per question:
+
+| Setting | Options | What happens |
+|---|---|---|
+| Answer from | Full OCR / Extracted data / Both | OCR: page-local chunks of paragraphs, headings and table rows. Extracted: the latest extraction run of each document (evidence, events, relationships, governance, theme summaries, named people and places) from `/api/extraction/results`. Both: the two together. |
+| Depth | Focused / Thorough | Focused: the best passages across all documents (at most 4 per document, 18 in all), one model call. Thorough: the best 3 passages of every document that matches, read in batches of about 18 passages (4 calls in parallel), each batch returns cited notes, and a final call writes the answer. |
+| Model | Nova Lite, Nova Pro, Llama 3.1 8B, Claude Haiku 4.5 | Writes the answer. A small helper model (Nova Lite) first rewrites follow-up questions into standalone ones and lists search keywords, including old spellings and related terms. |
+
+Flow (`backend/corpus.py`): understand the question → gather passages for the selected
+documents (DynamoDB queries in parallel) → BM25 rank (question words weigh 1, helper
+keywords 0.5, headings count) → answer (focused or thorough) → check markers against the
+passages given → for each cited passage pick the blocks that best match the sentences
+citing it, so the viewer can draw boxes.
+
+Documents are prepared for OCR search automatically the first time they are asked
+about: the frontend asks the indexer which are ready (`action: "status"`), indexes the
+rest (batches of 8 documents per invocation, in parallel) and then asks.
+
+Chunker version 3 stores, for every chunk, `blocks`: the kind (`title`, `section_header`,
+`text`, `list`, `table`, `line`), the normalised box and the character span of each
+layout block, and `section` (the heading it sits under). Page headers, footers and page
+numbers are left out. Documents indexed with older versions are re-indexed on first use.
+
+Request (`POST /api/llm/chat`):
+`{"mode": "corpus", "question": "...", "document_ids": [...], "model_ids": ["amazon.nova-pro-v1:0"], "source": "ocr|extracted|both", "depth": "focused|thorough", "chat_id": "...", "document_names": {"id": "name"}}`.
+The job record carries `stage` (progress text) while it runs; the answer is
+`result.answers[0]` with `text`, `sources[]` (`source_id`, `cited`, `document_id`, `filename`,
+`page`, `kind`, `excerpt`, `highlights[{bbox, kind, table?}]`), and what was searched.
+
+Deploy with `bash backend/deploy.sh` (saves the current functions first, raises the chat
+timeout to 10 minutes and sets `EXTRACTION_API_BASE_URL`). No new API routes or tables
+are needed. Run the frontend inside the main app with `npm run dev:embedded` (port 3002).
+
 ## OCR indexing and chunking
 
 Indexing reads the NLP pipeline's `/document/{document_id}` metadata and then fetches

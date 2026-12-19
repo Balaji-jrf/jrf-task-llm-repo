@@ -72,7 +72,8 @@ def lambda_handler(event, context):
             chats, kwargs = [], {
                 "FilterExpression": "turn_id = :m",
                 "ExpressionAttributeValues": {":m": "META"},
-                "ProjectionExpression": "chat_id, title, document_ids, model_ids, updated_at, turn_count",
+                "ProjectionExpression": "chat_id, title, document_ids, model_ids, updated_at, turn_count, #md",
+                "ExpressionAttributeNames": {"#md": "mode"},
             }
             while True:
                 resp = _chats_table.scan(**kwargs)
@@ -156,6 +157,7 @@ def lambda_handler(event, context):
                 if not last_key:
                     break
                 kwargs["ExclusiveStartKey"] = last_key
+            chunks = [c for c in chunks if not str(c.get("chunk_id", "")).startswith("#")]
             chunks.sort(key=lambda c: (c.get("page_start", c.get("page", 0)), c.get("chunk_id", "")))
             return _cors({
                 "document_id": doc_id,
